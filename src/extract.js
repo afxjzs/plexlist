@@ -93,11 +93,16 @@
 
   function imdbTitleToItem(t, position) {
     if (!t || !t.id) return null;
+    /* On an episode, the show it belongs to. Lets the worker read that one show
+     * instead of every episode on the server. */
+    const show = t.series?.series;
     return {
       imdbId: t.id,
       title: t.titleText?.text || null,
       year: t.releaseYear?.year ?? null,
       kind: t.titleType?.id || null, // movie | tvSeries | tvEpisode | …
+      seriesId: show?.id || null,
+      seriesTitle: show?.titleText?.text || null,
       position,
     };
   }

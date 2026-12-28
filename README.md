@@ -20,6 +20,7 @@ plex.tv and your own server — there is no backend.
 |---|---|---|
 | IMDb | `/chart/<name>/` | `imdb.com/chart/top/` — 250 titles |
 | IMDb | `/list/ls…/` | `imdb.com/list/ls068082370/` — 250 titles |
+| IMDb | `/list/ls…/` (TV episodes) | `imdb.com/list/ls033973384/` — 137 episodes |
 | Letterboxd | `/…/list/…/` | `letterboxd.com/arinbicer/list/mcu/` — 60 films |
 | Letterboxd | `/…/list/…/` (paginated) | `letterboxd.com/official/list/letterboxds-top-500-films/` — 500 films across 5 pages |
 
@@ -117,7 +118,7 @@ content.js   renders the dialog               background.js orchestrates, owns t
 The content script never sees your Plex token, and the service worker never
 touches IMDb or Letterboxd.
 
-Three decisions worth knowing:
+Four decisions worth knowing:
 
 **Reading the page rather than fetching it.** IMDb blocks automated fetches:
 `curl` gets HTTP 202 with an empty body and headless Chromium gets 403 with a
@@ -125,8 +126,13 @@ Three decisions worth knowing:
 logged-in browser reads a page that is already rendered, so there is nothing to
 work around.
 
-**Matching on ids, not titles.** Plex returns external ids for a whole library in
-one request (`?includeGuids=1`), so an IMDb id is an exact lookup. Titles are
+**Reading only what the list needs.** IMDb names the series each episode belongs
+to, so a list of episodes reads those shows and nothing else: no movie libraries,
+no other shows' episodes. Library listings are read 1,000 items at a time, because
+Chrome kills an extension worker whose request goes 30 seconds without a response.
+
+**Matching on ids, not titles.** Plex returns external ids along with a library
+listing (`?includeGuids=1`), so an IMDb id is an exact lookup. Titles are
 not: measured against a real library, number-matching scored 50/50 where exact
 title matching scored 47/50, and the misses were apostrophes and part numbering,
 not near-misses. Title matching quietly drops items, which is the worst failure
@@ -155,8 +161,10 @@ and the site whose page you already have open. Full detail in
 
 ```bash
 npm test                      # matcher unit tests, no network
+npm run e2e                   # real extension in Chromium against a fake Plex, about a minute
 npm run check:imdb-chart      # live extractor check
 npm run check:imdb-list
+npm run check:imdb-episodes
 npm run check:letterboxd
 npm run check:letterboxd-paged
 npm run smoke:imdb            # drives the real dialog against a stubbed chrome.*
@@ -229,6 +237,7 @@ src/content.js       the dialog (content script)
 src/plex.js          Plex API client (module, service worker)
 src/background.js    orchestration, token ownership (service worker)
 test/match-test.mjs  matcher unit tests
+test/e2e-episodes.mjs   sign-in to playlist, against a slow fake Plex
 test/extract-check.js + run-extract-check.sh   live extractor check
 LEARNINGS.md         the Plex and IMDb findings this was built from
 ```

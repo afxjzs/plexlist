@@ -33,7 +33,9 @@ OUT="$("$B" --headed js "self.__plexlistDrive()")"
 echo "$OUT"
 
 fail() { echo "UI SMOKE FAILED: $1" >&2; exit 1; }
-has()  { printf '%s' "$OUT" | grep -q "$1"; }
+# A here-string, not a pipe: grep -q quits at the match, and under pipefail the
+# writer's broken pipe can turn a pass into a failure.
+has()  { grep -q "$1" <<<"$OUT"; }
 
 has '"ready": true'            || fail "panel never reached a ready state"
 has '"panelVisible": true'     || fail "panel did not open"

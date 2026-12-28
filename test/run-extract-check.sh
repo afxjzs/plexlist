@@ -28,7 +28,9 @@ OUT="$("$B" --headed js "self.__plexlistCheck()")"
 echo "$OUT"
 
 # The check reports its own verdict; trust that, not the exit code of `browse`.
-if ! printf '%s' "$OUT" | grep -q '"PASS": true'; then
+# A here-string, not a pipe: grep -q quits at the match, and under pipefail the
+# writer's broken pipe then turned some passes into failures.
+if ! grep -q '"PASS": true' <<<"$OUT"; then
   echo "EXTRACT CHECK FAILED for $URL" >&2
   exit 1
 fi

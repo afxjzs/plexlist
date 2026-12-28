@@ -82,28 +82,45 @@ async function getConn(session, serverId) {
   return conn;
 }
 
-async function getIndex(session, conn, progress, { withEpisodes } = {}) {
-  if (session.index && session.indexMachine === conn.machine) {
-    if (!withEpisodes || session.index.episodesLoaded) return session.index;
-  } else {
-    const cached = await plex.loadCachedIndex(conn.machine);
-    if (cached) {
-      session.index = cached;
-      session.indexMachine = conn.machine;
-      if (!withEpisodes || cached.episodesLoaded) return cached;
-    }
+/* Returns an index holding at least what these items need, reading only the parts
+ * that are not already cached.
+ *
+ * Works on a local `index` throughout: switching servers starts a second lookup on
+ * the same session, and going through session.index after an await could pick up
+ * the other server's. */
+async function getIndex(session, conn, items, progress, { everyEpisode = false } = {}) {
+  let index = session.indexMachine === conn.machine ? session.index : null;
+  if (!index) index = await plex.loadCachedIndex(conn.machine);
+  if (!index) {
+    progress("Reading your library…");
+    index = await plex.buildIndex(conn);
   }
 
-  if (!session.index || session.indexMachine !== conn.machine) {
-    progress("Reading your library…");
-    session.index = await plex.buildIndex(conn, progress);
-    session.indexMachine = conn.machine;
+  const size = () => Object.keys(index.titles).length;
+  const before = size();
+
+  const episodes = items.filter((i) => i.kind === "tvEpisode");
+  if (episodes.length < items.length) await plex.addMovies(conn, index, progress);
+  await plex.addShows(conn, index, progress);
+  if (everyEpisode || episodes.some((i) => !i.seriesId)) {
+    await plex.addAllEpisodes(conn, index, progress);
+  } else if (episodes.length) {
+    await plex.addEpisodesOf(conn, index, episodes, progress);
   }
-  if (withEpisodes && !session.index.episodesLoaded) {
-    await plex.addEpisodes(conn, session.index, progress);
+
+  session.index = index;
+  session.indexMachine = conn.machine;
+  if (size() !== before) {
+    try {
+      await plex.saveCachedIndex(conn.machine, index);
+    } catch (e) {
+      /* Chrome caps this storage at 10MB, which every episode on a big server
+       * exceeds. The lookup is still good, so carry on; the only cost is reading
+       * the library again next time. */
+      console.error(`PlexList: could not cache the library index: ${e.message}`);
+    }
   }
-  await plex.saveCachedIndex(conn.machine, session.index);
-  return session.index;
+  return index;
 }
 
 /* ------------------------------------------------------------------ commands */
@@ -134,21 +151,14 @@ const commands = {
     const conn = await getConn(session, msg.serverId);
     const items = msg.items || [];
 
-    /* Episodes are the expensive pull, so only take it when the list actually
-     * contains one. */
-    const wantsEpisodes = items.some((i) => i.kind === "tvEpisode");
-    let index = await getIndex(session, conn, progress, { withEpisodes: wantsEpisodes });
-
+    let index = await getIndex(session, conn, items, progress);
     let result = plex.matchItems(items, index);
 
-    /* If ids went unmatched and we have not read episodes yet, the misses may be
-     * episodes sitting in a TV library. Pay for that pull once, then re-match. */
-    if (!wantsEpisodes && result.missing.length && !index.episodesLoaded) {
-      const couldBeEpisode = result.missing.some((i) => !i.kind || i.kind === "tvEpisode");
-      if (couldBeEpisode) {
-        index = await getIndex(session, conn, progress, { withEpisodes: true });
-        result = plex.matchItems(items, index);
-      }
+    /* A miss of unknown type may be an episode. Pay for the full pull once, then
+     * re-match. */
+    if (!index.episodesLoaded && result.missing.some((i) => !i.kind)) {
+      index = await getIndex(session, conn, items, progress, { everyEpisode: true });
+      result = plex.matchItems(items, index);
     }
 
     return {
