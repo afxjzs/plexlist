@@ -11,12 +11,20 @@
 
 const PRODUCT = "PlexList";
 const BATCH = 150; // rating keys per request; see LEARNINGS.md §5 (safe, not a known max)
+const PAGE = 1000; // library items per request
+const META_BATCH = 50; // full-metadata items per request; these are far heavier
+
+/* Chrome kills an extension worker when a fetch goes 30s without a response, and
+ * all the panel can say then is "the extension worker disconnected". Give up
+ * first, so the error names the request that was slow. */
+const SERVER_TIMEOUT = 25000;
 
 /* ------------------------------------------------------------------ storage */
 
 const KEY_TOKEN = "plex_token";
 const KEY_CID = "plex_client_id";
 const KEY_INDEX = "plex_index_cache";
+const INDEX_VERSION = 2; // bump when newIndex() changes shape, so old caches are re-read
 
 export async function getToken() {
   const s = await chrome.storage.local.get(KEY_TOKEN);
@@ -50,21 +58,24 @@ async function jsonFetch(url, opts = {}) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), ms);
   let res;
+  let text;
   try {
     res = await fetch(url, {
       method: opts.method || "GET",
       headers: opts.headers,
       signal: ctl.signal,
     });
+    /* Inside the timeout: a body can stall after the headers have arrived. */
+    if (res.ok && res.status !== 204) text = await res.text();
   } catch (e) {
-    clearTimeout(timer);
-    if (e.name === "AbortError") throw new Error(`timed out after ${ms / 1000}s`);
+    if (e.name === "AbortError") {
+      throw new Error(`${url.split("?")[0]} timed out after ${ms / 1000}s`);
+    }
     throw new Error(`${url.split("?")[0]} failed: ${e.message}`);
+  } finally {
+    clearTimeout(timer);
   }
-  clearTimeout(timer);
   if (!res.ok) throw new Error(`Plex returned HTTP ${res.status} for ${url.split("?")[0]}`);
-  if (res.status === 204) return {};
-  const text = await res.text();
   if (!text) return {};
   try {
     return JSON.parse(text);
@@ -97,7 +108,7 @@ function srvGet(conn, path, params) {
   const q = new URLSearchParams(params || {}).toString();
   return jsonFetch(conn.base + path + (q ? "?" + q : ""), {
     headers: srvHeaders(conn),
-    timeout: 60000,
+    timeout: SERVER_TIMEOUT,
   });
 }
 
@@ -106,8 +117,40 @@ function srvSend(conn, method, path, params) {
   return jsonFetch(conn.base + path + (q ? "?" + q : ""), {
     method,
     headers: srvHeaders(conn),
-    timeout: 60000,
+    timeout: SERVER_TIMEOUT,
   });
+}
+
+/* Reads a whole listing a page at a time, so no single response is slow enough
+ * for Chrome to kill the worker. `onPage(soFar, total)` runs after each page.
+ *
+ * Throws rather than returning a short listing: a partial index would report
+ * titles as "not in that library" when they are. */
+async function srvGetAll(conn, path, params, onPage) {
+  const all = [];
+  for (;;) {
+    const r = await srvGet(conn, path, {
+      ...params,
+      "X-Plex-Container-Start": all.length,
+      "X-Plex-Container-Size": PAGE,
+    });
+    const c = r?.MediaContainer;
+    if (!c) throw new Error(`Plex returned no listing for ${path}`);
+    const got = c.Metadata || [];
+    for (const m of got) all.push(m);
+
+    /* No totalSize means the server did not page, so this was everything —
+     * unless it is exactly one full page, which cannot be told apart from a cut. */
+    if (c.totalSize == null && got.length === PAGE) {
+      throw new Error(`Plex did not say how many items ${path} has`);
+    }
+    const total = c.totalSize ?? all.length;
+    onPage?.(all.length, total);
+    if (all.length >= total) return all;
+    if (!got.length) {
+      throw new Error(`Plex stopped at ${all.length} of ${total} items for ${path}`);
+    }
+  }
 }
 
 /* --------------------------------------------------------------------- auth */
@@ -217,15 +260,17 @@ export async function connect(server) {
 /* ---------------------------------------------------------------- the index
  *
  * The finding the whole extension rests on: Plex stores external ids and hands
- * them over for an entire library in one request. Verified: 5,879 movies with
- * Guid arrays in 6.9s. Without includeGuids=1 there is no Guid array at all, and
- * there is no server-side guid lookup (verified: ?guid=… returns size=0), so the
- * index must be built client-side.
+ * them over with a library listing. Verified: 5,879 movies with Guid arrays in
+ * 6.9s. Without includeGuids=1 there is no Guid array at all, and there is no
+ * server-side guid lookup (verified: ?guid=… returns size=0), so the index must
+ * be built client-side.
  *
  *   type=1 movies, type=2 shows, type=4 episodes.
  *
- * Episodes are the expensive pull and most lists do not need them, so they are
- * fetched lazily — only when ids are still unmatched after movies and shows.
+ * It is filled in only as far as a list needs. Movies are skipped for a list of
+ * nothing but episodes, and episodes are read one show at a time when the list
+ * says which shows it is about. Reading every episode on the server is the last
+ * resort: on a big TV library it takes minutes.
  */
 
 function normTitle(s) {
@@ -238,13 +283,27 @@ function normTitle(s) {
 }
 
 export function newIndex(sections = []) {
-  return { byGuid: {}, byTitleYear: {}, titles: {}, episodesLoaded: false, sections };
+  return {
+    byGuid: {},
+    byTitleYear: {},
+    titles: {},
+    sections,
+    showsByGuid: {}, // every copy of a show, unlike byGuid
+    showsByTitle: {},
+    moviesLoaded: false,
+    showsLoaded: false,
+    episodesLoaded: false, // every episode on the server
+    showEpisodesLoaded: {}, // show ratingKey -> true
+  };
 }
 
 /* Exported so test/match-test.mjs builds its fixtures through the same code path
  * production uses, rather than hand-rolling a lookalike that can drift. */
 export function indexAdd(index, m) {
   const key = String(m.ratingKey);
+  /* An episode can arrive twice: with its show, then in a full read. Counting it
+   * twice would make its title look ambiguous. */
+  if (index.titles[key]) return;
   for (const g of m.Guid || []) {
     if (!g.id) continue;
     /* First writer wins: duplicate rips of the same film should not shuffle
@@ -256,6 +315,15 @@ export function indexAdd(index, m) {
     (index.byTitleYear[tk] = index.byTitleYear[tk] || []).push(key);
   }
   index.titles[key] = { title: m.title, year: m.year, type: m.type };
+
+  if (m.type === "show") {
+    for (const g of m.Guid || []) {
+      if (g.id) (index.showsByGuid[g.id] = index.showsByGuid[g.id] || []).push(key);
+    }
+    /* Prefixed: a bare "constructor" would hit Object.prototype. */
+    const tk = "title:" + normTitle(m.title);
+    if (m.title) (index.showsByTitle[tk] = index.showsByTitle[tk] || []).push(key);
+  }
 }
 
 export async function listSections(conn) {
@@ -267,55 +335,93 @@ export async function listSections(conn) {
   }));
 }
 
-/* Builds movie + show coverage. Returns the index and the section list so the
- * caller can extend it with episodes if needed. */
-export async function buildIndex(conn, onProgress) {
-  const sections = await listSections(conn);
-  const index = newIndex(sections);
-
-  const movieSecs = sections.filter((s) => s.type === "movie");
-  const showSecs = sections.filter((s) => s.type === "show");
-  if (!movieSecs.length && !showSecs.length) {
+export async function buildIndex(conn) {
+  const index = newIndex(await listSections(conn));
+  if (!index.sections.some((s) => s.type === "movie" || s.type === "show")) {
     throw new Error("this server has no movie or TV libraries");
-  }
-
-  let done = 0;
-  const total = movieSecs.length + showSecs.length;
-  for (const sec of movieSecs) {
-    onProgress?.(`Reading “${sec.title}”… (${++done} of ${total} libraries)`);
-    const r = await srvGet(conn, `/library/sections/${sec.key}/all`, {
-      type: 1,
-      includeGuids: 1,
-    });
-    for (const m of r?.MediaContainer?.Metadata || []) indexAdd(index, m);
-  }
-  for (const sec of showSecs) {
-    onProgress?.(`Reading “${sec.title}”… (${++done} of ${total} libraries)`);
-    const r = await srvGet(conn, `/library/sections/${sec.key}/all`, {
-      type: 2,
-      includeGuids: 1,
-    });
-    for (const m of r?.MediaContainer?.Metadata || []) indexAdd(index, m);
   }
   return index;
 }
 
+async function addSections(conn, index, { sectionType, itemType, label }, onProgress) {
+  for (const sec of index.sections.filter((s) => s.type === sectionType)) {
+    const what = `${label} “${sec.title}”…`;
+    onProgress?.(what);
+    const items = await srvGetAll(
+      conn,
+      `/library/sections/${sec.key}/all`,
+      { type: itemType, includeGuids: 1 },
+      (n, total) =>
+        onProgress?.(`${what} (${n.toLocaleString("en-US")} of ${total.toLocaleString("en-US")})`)
+    );
+    for (const m of items) indexAdd(index, m);
+  }
+}
+
+export async function addMovies(conn, index, onProgress) {
+  if (index.moviesLoaded) return;
+  await addSections(conn, index, { sectionType: "movie", itemType: 1, label: "Reading" }, onProgress);
+  index.moviesLoaded = true;
+}
+
+export async function addShows(conn, index, onProgress) {
+  if (index.showsLoaded) return;
+  await addSections(conn, index, { sectionType: "show", itemType: 2, label: "Reading" }, onProgress);
+  index.showsLoaded = true;
+}
+
 /* Episodes carry their own IMDb id (verified: imdb://tt0701122 for S8E23
  * "Homer's Enemy"), so episode-level lists work — but this is the slow pull. */
-export async function addEpisodes(conn, index, onProgress) {
-  if (index.episodesLoaded) return index;
-  const showSecs = index.sections.filter((s) => s.type === "show");
-  let done = 0;
-  for (const sec of showSecs) {
-    onProgress?.(`Reading episodes in “${sec.title}”… (${++done} of ${showSecs.length})`);
-    const r = await srvGet(conn, `/library/sections/${sec.key}/all`, {
-      type: 4,
-      includeGuids: 1,
-    });
-    for (const m of r?.MediaContainer?.Metadata || []) indexAdd(index, m);
-  }
+export async function addAllEpisodes(conn, index, onProgress) {
+  if (index.episodesLoaded) return;
+  await addSections(
+    conn,
+    index,
+    { sectionType: "show", itemType: 4, label: "Reading every episode in" },
+    onProgress
+  );
   index.episodesLoaded = true;
-  return index;
+}
+
+/* Reads only the shows these episodes belong to. Needs addShows first.
+ *
+ * A show is found by id, or by title if the library has no id for it. The title
+ * only decides where to look; the episodes themselves still match by id. Every
+ * copy of a show is read, because one library may hold episodes another lacks.
+ * A show that is not on the server is skipped, and its episodes are reported as
+ * missing like any other title. */
+export async function addEpisodesOf(conn, index, items, onProgress) {
+  if (index.episodesLoaded) return;
+  const wanted = new Map(); // show ratingKey -> title
+  for (const it of items) {
+    const keys =
+      index.showsByGuid["imdb://" + it.seriesId] ||
+      index.showsByTitle["title:" + normTitle(it.seriesTitle)] ||
+      [];
+    for (const k of keys) if (!index.showEpisodesLoaded[k]) wanted.set(k, index.titles[k].title);
+  }
+
+  let done = 0;
+  for (const [key, title] of wanted) {
+    onProgress?.(
+      `Reading episodes of “${title}”…` + (wanted.size > 1 ? ` (${++done} of ${wanted.size} shows)` : "")
+    );
+    const eps = await srvGetAll(conn, `/library/metadata/${key}/allLeaves`, { includeGuids: 1 });
+
+    /* Not verified that allLeaves honors includeGuids. Batch metadata always
+     * carries ids (verified), so ask that for any episode that came without. */
+    const bare = eps.filter((e) => !e.Guid?.length).map((e) => e.ratingKey);
+    const full = new Map();
+    for (let i = 0; i < bare.length; i += META_BATCH) {
+      const r = await srvGet(
+        conn,
+        `/library/metadata/${bare.slice(i, i + META_BATCH).join(",")}`
+      );
+      for (const m of r?.MediaContainer?.Metadata || []) full.set(m.ratingKey, m);
+    }
+    for (const e of eps) indexAdd(index, full.get(e.ratingKey) || e);
+    index.showEpisodesLoaded[key] = true;
+  }
 }
 
 /* Cache keyed on machineIdentifier. The index is the expensive part and the
@@ -323,13 +429,13 @@ export async function addEpisodes(conn, index, onProgress) {
 export async function loadCachedIndex(machine) {
   const s = await chrome.storage.local.get(KEY_INDEX);
   const c = s[KEY_INDEX];
-  if (!c || c.machine !== machine) return null;
+  if (!c || c.machine !== machine || c.version !== INDEX_VERSION) return null;
   return c.index;
 }
 
 export async function saveCachedIndex(machine, index) {
   await chrome.storage.local.set({
-    [KEY_INDEX]: { machine, index, savedAt: Date.now() },
+    [KEY_INDEX]: { machine, index, version: INDEX_VERSION, savedAt: Date.now() },
   });
 }
 

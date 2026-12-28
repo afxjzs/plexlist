@@ -60,6 +60,11 @@ self.__plexlistCheck = async () => {
       r.source.startsWith("__NEXT_DATA__"),
       `fell back to ${r.source} — the __NEXT_DATA__ shape has changed`
     );
+    /* Without the series, the worker has to read every episode on the server. */
+    const eps = r.items.filter((i) => i.kind === "tvEpisode");
+    const noShow = eps.filter((i) => !/^tt\d+$/.test(i.seriesId || ""));
+    check(noShow.length === 0, `${noShow.length} of ${eps.length} episodes do not name their series`);
+    if (eps.length) note.push(`${eps.length} episodes from ${new Set(eps.map((i) => i.seriesId)).size} series`);
   }
 
   if (site === "letterboxd") {

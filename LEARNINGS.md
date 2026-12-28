@@ -233,6 +233,12 @@ playlist containing the first chunk of a list.
   stop loudly if it doesn't.
 - Lists mix films and episodes, and `titleType.id` tells you which, so you can skip the
   expensive Plex episode pull unless a list actually needs it.
+- *Verified 2026-12-28:* an episode's `listItem.series.series` holds its show's
+  `{ id, titleText:{text} }`, on all 137 episodes of `ls033973384`. Find that show in
+  Plex and read `/library/metadata/{showKey}/allLeaves` instead of every episode on
+  the server.
+- *Unverified:* whether `allLeaves` honors `includeGuids=1`. The extension asks for it,
+  and falls back to batch metadata for any episode that comes back without ids.
 
 ---
 
@@ -290,6 +296,15 @@ All *unverified* — I built a web page, not an extension. Flagging what I'd che
   read the DOM and hand back ids.
 - MV3 service workers are killed aggressively. Keep the library index in
   `chrome.storage.local` rather than in memory.
+- **A fetch that goes 30 seconds without a response kills the worker.** *Verified
+  2026-12-28* in Chromium against a fake Plex that needed 45s to list every episode:
+  the port dropped at 31s with no error beyond "disconnected". This is what broke
+  `imdb.com/list/ls033973384/` on a large shared server. Page every listing, and
+  time requests out before Chrome does so the error names the slow one.
+- **An attached debugger hides that bug**, because Chrome keeps a debugged worker
+  alive. That includes Playwright, which attaches to workers by itself.
+- `chrome.storage.local` holds 10MB. An index of every episode on a big server does
+  not fit, so a failed cache write must not fail the lookup.
 
 ---
 
